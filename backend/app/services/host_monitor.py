@@ -12,6 +12,29 @@ Includes:
   - File Integrity Monitoring (FIM) via watchdog
   - Network anomaly detection (C2/scanner beaconing)
   - Event bus publishing for WebSocket streaming
+
+FIM volume control (v1.7.35). A recursive watch on /tmp made the server's own
+build/copy/deploy scratch folders produce ~130k fim rows/day (~1.5 events/s),
+each one a SELECT + INSERT + commit + WebSocket publish. Now:
+  - Sensitive trees stay recursive (/etc, ~/.ssh, LaunchAgents/Daemons, cron,
+    sudoers.d, cloud credential dirs).
+  - Scratch trees (/tmp, /private/tmp, /var/tmp, /var/log) are watched at the
+    TOP LEVEL ONLY: that is where droppers normally land (and where the
+    /tmp/bun_* and /tmp/setup.mjs critical markers live). Files created inside
+    a subfolder of /tmp are not seen: that is the one detection given up.
+  - Per-directory aggregation: more than AEGIS_FIM_DIR_MAX_EVENTS events in one
+    directory within AEGIS_FIM_DIR_WINDOW_S seconds are collapsed into a single
+    summary row ("N file changes in <dir> in T s"). Critical events are never
+    collapsed.
+Environment variables (comma-separated path lists):
+  AEGIS_FIM_RECURSIVE_PATHS  full replacement of the recursive watch list
+  AEGIS_FIM_SHALLOW_PATHS    default: /tmp,/private/tmp,/var/tmp,/var/log
+  AEGIS_FIM_EXCLUDE          path prefixes ignored entirely (default: none)
+  AEGIS_FIM_DIR_MAX_EVENTS   default 20
+  AEGIS_FIM_DIR_WINDOW_S     default 10
+Note: these host-monitor rows only feed the database and the WebSocket. Sigma
+fim rules (ransomware canary / ransom note) consume events reported by endpoint
+agents through /agents/events, a different path that this module does not touch.
 """
 
 import asyncio
@@ -74,11 +97,17 @@ SUSPICIOUS_PROCESSES: dict[str, str] = {
 #   - cron / systemd / sudoers persistence (T1053, T1548)
 #   - Cloud credential exfil targets (~/.aws, ~/.kube, ~/.docker)
 #   - Container runtime sensitive paths (runc /dev/null/console swap class)
-FIM_PATHS = [
+def _env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return [os.path.expanduser(p.strip()) for p in raw.split(",") if p.strip()]
+
+
+# Recursive: sensitive trees where any depth matters.
+FIM_RECURSIVE_PATHS = _env_list("AEGIS_FIM_RECURSIVE_PATHS", [
     "/etc/",
     os.path.expanduser("~/.ssh/"),
-    "/tmp/",
-    "/var/log/",
     # macOS launch persistence — CVE-2025-24085 class
     "/Library/LaunchDaemons/",
     "/Library/LaunchAgents/",
@@ -95,7 +124,95 @@ FIM_PATHS = [
     os.path.expanduser("~/.kube/"),
     os.path.expanduser("~/.docker/"),
     os.path.expanduser("~/.config/gh/"),
-]
+])
+# Shallow: scratch/log dirs, top level only (see module docstring).
+FIM_SHALLOW_PATHS = _env_list("AEGIS_FIM_SHALLOW_PATHS", [
+    "/tmp/", "/private/tmp/", "/var/tmp/", "/var/log/",
+])
+FIM_EXCLUDE_PREFIXES = tuple(_env_list("AEGIS_FIM_EXCLUDE", []))
+FIM_DIR_MAX_EVENTS = int(os.environ.get("AEGIS_FIM_DIR_MAX_EVENTS", "20"))
+FIM_DIR_WINDOW_S = float(os.environ.get("AEGIS_FIM_DIR_WINDOW_S", "10"))
+# Back-compat name: every watched path.
+FIM_PATHS = FIM_RECURSIVE_PATHS + FIM_SHALLOW_PATHS
+
+
+def _norm_dir(p: str) -> str:
+    """Canonical directory key: symlinks resolved (/tmp -> /private/tmp), no trailing slash."""
+    try:
+        return os.path.realpath(p).rstrip("/") or "/"
+    except Exception:
+        return p.rstrip("/") or "/"
+
+
+def fim_watch_plan() -> list[tuple[str, bool]]:
+    """(path, recursive) pairs to schedule, deduplicated by real path.
+    A path that is both recursive and shallow stays recursive."""
+    plan: dict[str, tuple[str, bool]] = {}
+    for p in FIM_SHALLOW_PATHS:
+        plan[_norm_dir(p)] = (p, False)
+    for p in FIM_RECURSIVE_PATHS:
+        plan[_norm_dir(p)] = (p, True)
+    return list(plan.values())
+
+
+def fim_path_allowed(path: str, shallow_roots=None, recursive_roots=None) -> bool:
+    """Defense in depth on top of the observer: drop excluded prefixes, and drop
+    anything below a shallow root (some watchdog backends report the subtree
+    even for non-recursive watches)."""
+    if FIM_EXCLUDE_PREFIXES and path.startswith(FIM_EXCLUDE_PREFIXES):
+        return False
+    if not shallow_roots:
+        return True
+    parent = _norm_dir(os.path.dirname(path))
+    if parent in shallow_roots:
+        return True
+    for r in shallow_roots:
+        if parent.startswith(r + "/"):
+            if recursive_roots and any(parent == q or parent.startswith(q + "/") for q in recursive_roots):
+                return True
+            return False
+    return True
+
+
+class FimAggregator:
+    """Per-directory burst collapsing. admit() says whether an event is stored
+    individually; flush() returns summary dicts for directories whose window
+    ended with suppressed events."""
+
+    def __init__(self, max_events=None, window_s=None):
+        self.max_events = FIM_DIR_MAX_EVENTS if max_events is None else max_events
+        self.window_s = FIM_DIR_WINDOW_S if window_s is None else window_s
+        # dir -> [window_start, passed, suppressed]
+        self._dirs: dict[str, list] = {}
+
+    def admit(self, path: str, now: float, critical: bool = False) -> bool:
+        if critical:
+            return True
+        d = os.path.dirname(path)
+        st = self._dirs.get(d)
+        if st is None or now - st[0] >= self.window_s:
+            carried = st[2] if st and st[2] else 0  # keep unreported debt
+            self._dirs[d] = [now, 1, carried]
+            return True
+        if st[1] < self.max_events:
+            st[1] += 1
+            return True
+        st[2] += 1
+        return False
+
+    def flush(self, now: float) -> list[dict]:
+        out = []
+        for d in list(self._dirs):
+            start, _passed, suppressed = self._dirs[d]
+            if now - start >= self.window_s:
+                if suppressed:
+                    out.append({"dir": d, "count": suppressed, "window_s": self.window_s})
+                del self._dirs[d]
+        if len(self._dirs) > 4096:  # hard cap against path scans
+            for d in list(self._dirs)[: len(self._dirs) - 4096]:
+                del self._dirs[d]
+        return out
+
 
 # Path patterns that elevate severity to critical regardless of base dir.
 # Matched as substring against the full file path. Add new IOCs here, not in
@@ -129,6 +246,19 @@ NET_ANOMALY_THRESHOLD = 20
 # -----------------------------------------------------------------------
 # FIM handler (watchdog -> asyncio bridge)
 # -----------------------------------------------------------------------
+
+def fim_severity(file_path: str) -> EventSeverity:
+    # Critical markers win over everything else
+    if any(marker in file_path for marker in FIM_CRITICAL_MARKERS):
+        return EventSeverity.critical
+    if "ssh" in file_path.lower():
+        return EventSeverity.high
+    if file_path.startswith("/etc/"):
+        return EventSeverity.high
+    if file_path.startswith(("/tmp/", "/private/tmp/")):
+        return EventSeverity.low
+    return EventSeverity.medium
+
 
 class _FIMHandler(FileSystemEventHandler):
     """Watchdog handler that pushes file events into an asyncio queue."""
@@ -241,11 +371,14 @@ class HostMonitor:
         self._fim_queue = asyncio.Queue()
         handler = _FIMHandler(self._fim_queue, loop)
         self._fim_observer = Observer()
-        for path in FIM_PATHS:
+        plan = fim_watch_plan()
+        self._fim_shallow = {_norm_dir(p) for p, rec in plan if not rec}
+        self._fim_recursive = {_norm_dir(p) for p, rec in plan if rec}
+        for path, recursive in plan:
             if os.path.isdir(path):
                 try:
-                    self._fim_observer.schedule(handler, path, recursive=True)
-                    logger.info("FIM watching: %s", path)
+                    self._fim_observer.schedule(handler, path, recursive=recursive)
+                    logger.info("FIM watching: %s (%s)", path, "recursive" if recursive else "top level")
                 except Exception as e:
                     logger.warning("FIM cannot watch %s: %s", path, e)
         self._fim_observer.daemon = True
@@ -254,71 +387,83 @@ class HostMonitor:
 
     async def _fim_consumer(self):
         """Drain the FIM queue and persist events + publish to event_bus."""
+        agg = FimAggregator()
         while self._running:
             try:
                 item = await asyncio.wait_for(self._fim_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
-                continue
+                item = None
             except asyncio.CancelledError:
                 break
 
-            kind = item["kind"]
-            file_path = item["path"]
-
-            severity = EventSeverity.medium
-            # Critical markers win over everything else
-            if any(marker in file_path for marker in FIM_CRITICAL_MARKERS):
-                severity = EventSeverity.critical
-            elif "ssh" in file_path.lower():
-                severity = EventSeverity.high
-            elif file_path.startswith("/etc/"):
-                severity = EventSeverity.high
-            elif file_path.startswith("/tmp/"):
-                severity = EventSeverity.low
-
-            now = datetime.utcnow()
-            client_id = await self._get_client_id()
-            if not client_id:
-                continue
-
-            ev = AgentEvent(
-                agent_id=AGENT_ID,
-                client_id=client_id,
-                category=EventCategory.fim,
-                severity=severity,
-                title=f"{kind}: {file_path}",
-                details={
-                    "kind": kind,
-                    "path": file_path,
-                    "is_directory": item.get("is_dir", False),
-                },
-                timestamp=now,
-            )
-
-            async with async_session() as db:
-                db.add(ev)
-                await db.commit()
-
-            # Publish to event_bus for WebSocket
             try:
-                await event_bus.publish("edr.event", {
-                    "type": "fim",
-                    "kind": kind,
-                    "path": file_path,
-                    "severity": severity.value,
-                    "agent_id": AGENT_ID,
-                    "timestamp": now.isoformat(),
-                })
+                for summ in agg.flush(time.monotonic()):
+                    await self._store_fim(
+                        "file_burst", summ["dir"], EventSeverity.low, False,
+                        title=f"{summ['count']} file changes in {summ['dir']} in {summ['window_s']:.0f} s (collapsed)",
+                        extra={"suppressed": summ["count"], "window_s": summ["window_s"]},
+                    )
+                if item is None:
+                    continue
+
+                kind = item["kind"]
+                file_path = item["path"]
+                if not fim_path_allowed(file_path, getattr(self, "_fim_shallow", None),
+                                        getattr(self, "_fim_recursive", None)):
+                    continue
+
+                severity = fim_severity(file_path)
+                if not agg.admit(file_path, time.monotonic(), severity == EventSeverity.critical):
+                    continue
+                await self._store_fim(kind, file_path, severity, item.get("is_dir", False))
+            except asyncio.CancelledError:
+                break
             except Exception as e:
-                logger.debug("FIM event_bus publish failed: %s", e)
+                logger.warning("FIM consumer error: %s", e)
+
+    async def _store_fim(self, kind, file_path, severity, is_dir, title=None, extra=None):
+        now = datetime.utcnow()
+        client_id = await self._get_client_id()
+        if not client_id:
+            return
+        details = {"kind": kind, "path": file_path, "is_directory": is_dir}
+        if extra:
+            details.update(extra)
+        ev = AgentEvent(
+            agent_id=AGENT_ID,
+            client_id=client_id,
+            category=EventCategory.fim,
+            severity=severity,
+            title=title or f"{kind}: {file_path}",
+            details=details,
+            timestamp=now,
+        )
+        async with async_session() as db:
+            db.add(ev)
+            await db.commit()
+        try:
+            await event_bus.publish("edr.event", {
+                "type": "fim",
+                "kind": kind,
+                "path": file_path,
+                "severity": severity.value,
+                "agent_id": AGENT_ID,
+                "timestamp": now.isoformat(),
+            })
+        except Exception as e:
+            logger.debug("FIM event_bus publish failed: %s", e)
 
     async def _get_client_id(self) -> Optional[str]:
+        cached = getattr(self, "_client_id_cache", None)
+        if cached:
+            return cached
         async with async_session() as db:
             result = await db.execute(
                 select(EndpointAgent).where(EndpointAgent.id == AGENT_ID)
             )
             agent = result.scalar_one_or_none()
-            return agent.client_id if agent else None
+            self._client_id_cache = agent.client_id if agent else None
+            return self._client_id_cache
 
     # ------------------------------------------------------------------
     # Registration

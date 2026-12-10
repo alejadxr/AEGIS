@@ -13,6 +13,8 @@ Data sources (read-only references, not modified here):
 
 Trained models are persisted to MODEL_DIR so they survive restarts.
 """
+from __future__ import annotations
+
 
 import asyncio
 import logging
@@ -25,8 +27,14 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-import numpy as np
-from sklearn.ensemble import IsolationForest
+from typing import TYPE_CHECKING
+
+# numpy and scikit-learn are imported lazily (inside train/evaluate helpers):
+# together with scipy they cost ~100 MB and ~3 s at process start, and nothing
+# needs them until a baseline actually trains or scores an observation.
+if TYPE_CHECKING:  # pragma: no cover
+    import numpy as np
+    from sklearn.ensemble import IsolationForest
 
 logger = logging.getLogger("aegis.behavioral_ml")
 
@@ -77,6 +85,8 @@ def _empty_metrics() -> dict[str, float]:
 
 def _metrics_to_array(metrics: dict[str, float]) -> np.ndarray:
     """Convert a metrics dict to a 1-D numpy array in canonical order."""
+    import numpy as np
+
     return np.array([metrics.get(f, 0.0) for f in FEATURE_NAMES], dtype=np.float64)
 
 
@@ -133,6 +143,9 @@ class AssetBaseline:
                 len(self.history),
             )
             return False
+
+        import numpy as np
+        from sklearn.ensemble import IsolationForest
 
         X = np.array([_metrics_to_array(m) for _, m in self.history])
 

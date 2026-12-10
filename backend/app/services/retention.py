@@ -16,6 +16,7 @@ Both jobs honor AEGIS_RETENTION_DRY_RUN=1 (logs intended changes without
 mutating). All deletions are appended to ~/.aegis/retention-audit.jsonl so
 operators can replay or audit purges.
 """
+import asyncio
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from app.models.action import Action
 from app.models.audit_log import AuditLog
 from app.models.attacker_profile import AttackerProfile
 from app.models.honeypot import HoneypotInteraction
+from app.models.endpoint_agent import AgentEvent
 
 from app.services.incident_triage import is_human_triaged
 
@@ -42,6 +44,20 @@ RETENTION_DAYS = int(os.environ.get("AEGIS_RETENTION_DAYS", "90"))
 # pauses for a few days is not closed under the operator's feet, yet short
 # enough that August's noise cannot linger. Criticals get twice as long because
 # a wrongly closed critical costs far more than a stale one.
+# EDR telemetry (agent_events) is high volume (~89 rows/min, 5.8 GB in prod) and
+# only has short-horizon consumers: process-tree/chain correlation reads the last
+# 24 h (process_tree.WINDOW_HOURS), the parent lookup 12 h, the /edr timeline a
+# caller-chosen window of minutes, and the per-agent dashboard feed is paged
+# newest-first. Nothing reads beyond a few days except a human scrolling the
+# feed, so 30 days keeps a month of forensic context at ~1/3 of the 90 d cost.
+# agent_events has no incident_id (events are not linked to incidents; incidents
+# copy what they need into their own JSON), so there is nothing to protect.
+AGENT_EVENTS_RETENTION_DAYS = int(os.environ.get("AEGIS_AGENT_EVENTS_RETENTION_DAYS", "30"))
+AGENT_EVENTS_BATCH_SIZE = int(os.environ.get("AEGIS_AGENT_EVENTS_BATCH_SIZE", "5000"))
+# Cap per nightly run so a huge first purge (millions of rows) spreads over a few
+# nights instead of holding the DB for the whole window: 800 x 5000 = 4M rows.
+AGENT_EVENTS_MAX_BATCHES = int(os.environ.get("AEGIS_AGENT_EVENTS_MAX_BATCHES", "800"))
+AGENT_EVENTS_BATCH_PAUSE_S = float(os.environ.get("AEGIS_AGENT_EVENTS_BATCH_PAUSE_S", "0.2"))
 AUTOCLOSE_DAYS = int(os.environ.get("AEGIS_INCIDENT_AUTOCLOSE_DAYS", "7"))
 AUTOCLOSE_CRITICAL_DAYS = int(os.environ.get("AEGIS_INCIDENT_AUTOCLOSE_CRITICAL_DAYS", "14"))
 # incidents.status is VARCHAR(20); "auto_closed" fits (11) and, unlike "resolved",
@@ -100,6 +116,54 @@ async def _purge_incidents(db, cutoff: datetime) -> int:
         total += result.rowcount or 0
 
 
+async def purge_agent_events(
+    cutoff: datetime,
+    batch_size: "int | None" = None,
+    pause_s: "float | None" = None,
+    dry_run: "bool | None" = None,
+    session_factory=None,
+    max_batches: "int | None" = None,
+) -> int:
+    """Delete agent_events older than `cutoff` in short transactions.
+
+    One transaction per batch (default 5000 rows) with a brief pause between
+    batches so the table is never locked for minutes and inserts from agents keep
+    flowing. Returns the number of rows deleted (or that would be, in DRY_RUN).
+    """
+    batch_size = batch_size or AGENT_EVENTS_BATCH_SIZE
+    pause_s = AGENT_EVENTS_BATCH_PAUSE_S if pause_s is None else pause_s
+    dry_run = DRY_RUN if dry_run is None else dry_run
+    factory = session_factory or async_session
+    max_batches = AGENT_EVENTS_MAX_BATCHES if max_batches is None else max_batches
+
+    if dry_run:
+        async with factory() as db:
+            n = (await db.execute(
+                select(func.count()).select_from(AgentEvent).where(AgentEvent.timestamp < cutoff)
+            )).scalar() or 0
+        return int(n)
+
+    total = 0
+    batches = 0
+    while batches < max_batches:
+        batches += 1
+        async with factory() as db:
+            ids = [r[0] for r in (await db.execute(
+                select(AgentEvent.id).where(AgentEvent.timestamp < cutoff).limit(batch_size)
+            )).all()]
+            if not ids:
+                return total
+            result = await db.execute(delete(AgentEvent).where(AgentEvent.id.in_(ids)))
+            await db.commit()
+            total += result.rowcount or 0
+        if len(ids) < batch_size:
+            return total
+        if pause_s:
+            await asyncio.sleep(pause_s)
+    logger.info("agent_events purge hit the per-run cap (%d batches); the rest goes on the next run", max_batches)
+    return total
+
+
 async def nightly_retention_purge() -> dict:
     """Delete records older than RETENTION_DAYS. Returns count summary."""
     cutoff = datetime.utcnow() - timedelta(days=RETENTION_DAYS)
@@ -143,6 +207,17 @@ async def nightly_retention_purge() -> dict:
 
         if not DRY_RUN:
             await db.commit()
+
+    # agent_events: own (shorter) retention, batched, outside the session above
+    # so each batch commits on its own.
+    ae_cutoff = datetime.utcnow() - timedelta(days=AGENT_EVENTS_RETENTION_DAYS)
+    summary["agent_events_cutoff"] = ae_cutoff.isoformat()
+    try:
+        summary["agent_events"] = await purge_agent_events(ae_cutoff)
+    except Exception as exc:
+        summary["agent_events"] = 0
+        summary["agent_events_error"] = str(exc)
+        logger.error(f"agent_events purge failed: {exc}")
 
     _audit({"job": "nightly_retention_purge", **summary})
     if DRY_RUN:
