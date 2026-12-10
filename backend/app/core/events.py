@@ -10,12 +10,22 @@ Target: event processing <5ms.
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine, Optional
 
 logger = logging.getLogger("aegis.events")
+
+# High-volume raw-line topics that no EventStream subscriber ever reads (the
+# stream has no in-process consumer; `log_line` only feeds the websocket and
+# `log_event` is consumed in-process by the correlation engine through the bus
+# handlers). Mirroring them into the stream cost a uuid4 + isoformat + dict copy
+# per log line and, on the in-memory backend, filled the queue until it started
+# evicting. Set AEGIS_EVENT_STREAM_ALL=1 to forward every type as before.
+_STREAM_SKIP_TYPES = frozenset({"log_line", "log_event"})
+_STREAM_FORWARD_ALL = os.environ.get("AEGIS_EVENT_STREAM_ALL", "").strip() == "1"
 
 # Priority levels (lower number = higher priority)
 PRIORITY_CRITICAL = 0
@@ -107,7 +117,9 @@ class EventBus:
         self._stats["events_published"] += 1
 
         # Redis Streams forwarding (if available, fire-and-forget)
-        if self._event_stream:
+        if self._event_stream and (
+            _STREAM_FORWARD_ALL or event_type not in _STREAM_SKIP_TYPES
+        ):
             stream_map = {
                 "alert_processed": "security_events",
                 "correlation_triggered": "security_events",

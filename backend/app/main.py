@@ -85,6 +85,9 @@ logging.basicConfig(
 # AEGIS tails its own log: no record may span lines (see log_sanitize).
 from app.core import log_sanitize  # noqa: E402
 log_sanitize.install()
+# httpx/apscheduler INFO records are read back by our own log watcher: lower them.
+from app.core import log_noise  # noqa: E402
+log_noise.install()
 logger = logging.getLogger("cayde6")
 
 
