@@ -340,6 +340,9 @@ async def lifespan(app: FastAPI):
     # Create tables
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # create_all never adds an index to a table that already exists.
+        from app.core.schema_indexes import ensure_indexes
+        await conn.run_sync(ensure_indexes)
     logger.info("Database tables created")
 
     # P0-7: rehydrate Honey-AI deception campaigns from Postgres into the

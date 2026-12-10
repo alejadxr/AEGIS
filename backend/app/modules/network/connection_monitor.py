@@ -213,11 +213,9 @@ class ConnectionMonitor:
             from app.models.threat_intel import ThreatIntel
 
             async with async_session() as db:
-                result = await db.execute(
-                    select(ThreatIntel).where(ThreatIntel.ioc_type == "ip")
-                )
-                for ioc in result.scalars().all():
-                    value = (ioc.ioc_value or "").strip()
+                from app.services import threat_intel_cache
+                for raw in await threat_intel_cache.load_ip_iocs(db):
+                    value = (raw or "").strip()
                     try:
                         ipaddress.ip_address(value)
                     except ValueError:

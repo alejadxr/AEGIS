@@ -246,16 +246,15 @@ class DNSMonitor:
 
             async with async_session() as db:
                 result = await db.execute(
-                    select(ThreatIntel).where(
+                    select(ThreatIntel.ioc_type, ThreatIntel.ioc_value).where(
                         ThreatIntel.ioc_type.in_(["domain", "ip"])
                     )
                 )
-                iocs = result.scalars().all()
-                for ioc in iocs:
-                    if ioc.ioc_type == "domain":
-                        self._malicious_domains.add(ioc.ioc_value.lower())
-                    elif ioc.ioc_type == "ip":
-                        self._malicious_ips.add(ioc.ioc_value)
+                for ioc_type, ioc_value in result.all():
+                    if ioc_type == "domain":
+                        self._malicious_domains.add(ioc_value.lower())
+                    elif ioc_type == "ip":
+                        self._malicious_ips.add(ioc_value)
 
             logger.info(
                 f"Loaded {len(self._malicious_domains)} malicious domains, "

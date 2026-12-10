@@ -1,12 +1,18 @@
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, Integer, Text, JSON, DateTime, ForeignKey
+from sqlalchemy import String, Integer, Text, JSON, DateTime, ForeignKey, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.models.base import Base, UUIDMixin
 
 
 class AttackerProfile(Base, UUIDMixin):
     __tablename__ = "attacker_profiles"
+    # Every lookup is by source_ip (alone: canary, ip_intel_history; with
+    # client_id: processor, profiler, firewall_sync). Leading with source_ip
+    # serves both shapes with one index.
+    __table_args__ = (
+        Index("ix_attacker_profiles_source_ip_client", "source_ip", "client_id"),
+    )
 
     client_id: Mapped[str] = mapped_column(String(36), ForeignKey("clients.id"), nullable=False)
     source_ip: Mapped[Optional[str]] = mapped_column(String(45))
