@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
 from app.models.threat_intel import ThreatIntel
+from app.services import threat_intel_cache
 from app.services.threat_intel_hub import threat_intel_hub
 
 logger = logging.getLogger("cayde6.threat_feeds")
@@ -530,21 +531,30 @@ class ThreatFeedManager:
         hits = self._check_cached_blocklists(ip)
 
         # Also check the DB for previously enriched data
-        db_hits: list[dict] = []
-        try:
-            async with async_session() as db:
-                result = await db.execute(
-                    select(ThreatIntel).where(ThreatIntel.ioc_value == ip).limit(10)
-                )
-                for ioc in result.scalars().all():
-                    db_hits.append({
-                        "source": ioc.source,
-                        "threat_type": ioc.threat_type,
-                        "confidence": ioc.confidence,
-                        "last_seen": ioc.last_seen.isoformat() if ioc.last_seen else None,
-                    })
-        except Exception as e:
-            logger.warning(f"DB lookup failed for {ip}: {e}")
+        # Called once per sigma-matched event, so the answer (clean IPs
+        # included) is cached briefly; any committed threat_intel write
+        # invalidates it. Only the 4 needed columns are read, not full rows.
+        db_hits = threat_intel_cache.get_reputation_rows(ip)
+        if db_hits is None:
+            db_hits = []
+            try:
+                async with async_session() as db:
+                    result = await db.execute(
+                        select(
+                            ThreatIntel.source, ThreatIntel.threat_type,
+                            ThreatIntel.confidence, ThreatIntel.last_seen,
+                        ).where(ThreatIntel.ioc_value == ip).limit(10)
+                    )
+                    for source, threat_type, confidence, last_seen in result.all():
+                        db_hits.append({
+                            "source": source,
+                            "threat_type": threat_type,
+                            "confidence": confidence,
+                            "last_seen": last_seen.isoformat() if last_seen else None,
+                        })
+                threat_intel_cache.put_reputation_rows(ip, db_hits)
+            except Exception as e:
+                logger.warning(f"DB lookup failed for {ip}: {e}")
 
         total_hits = len(hits) + len(db_hits)
         if total_hits == 0:

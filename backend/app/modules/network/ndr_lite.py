@@ -198,12 +198,8 @@ class NDRLite:
             from sqlalchemy import select
 
             async with async_session() as db:
-                result = await db.execute(
-                    select(ThreatIntel).where(ThreatIntel.ioc_type == "ip")
-                )
-                iocs = result.scalars().all()
-                for ioc in iocs:
-                    self._bad_ips.add(ioc.ioc_value)
+                from app.services import threat_intel_cache
+                self._bad_ips.update(await threat_intel_cache.load_ip_iocs(db))
             logger.info(f"NDR loaded {len(self._bad_ips)} bad IPs from threat_intel")
         except Exception as e:
             logger.warning(f"Could not load bad IPs: {e}")

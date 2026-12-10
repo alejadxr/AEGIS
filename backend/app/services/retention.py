@@ -378,9 +378,18 @@ async def expire_provisional_blocks() -> dict:
     now = datetime.utcnow()
 
     async with async_session() as db:
+        # Only rows that carry an expires_at can ever be acted on below, so
+        # filter on it in SQL instead of hydrating every block_ip action ever
+        # made. as_string() is ->> on PostgreSQL and JSON_EXTRACT on SQLite,
+        # and is NULL for a missing key or a JSON null, so it is a strict
+        # superset of what the Python checks below accept. The remaining
+        # conditions (provisional, expired_at, parseable/due date) stay in
+        # Python on purpose: provisional may be any truthy JSON value, which
+        # has no portable boolean cast.
         stmt = select(Action).where(
             Action.action_type == "block_ip",
             Action.status.in_(("approved", "executed")),
+            Action.parameters["expires_at"].as_string().isnot(None),
         )
         rows = (await db.execute(stmt)).scalars().all()
 
