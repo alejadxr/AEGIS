@@ -75,6 +75,9 @@ class AgentEvent(Base, UUIDMixin):
     # scan of the whole table per process_start event.
     __table_args__ = (
         Index("ix_agent_events_agent_cat_ts", "agent_id", "category", "timestamp"),
+        # Serves the retention purge (timestamp < cutoff across all agents);
+        # created in prod by alembic e6a3b9d24f58.
+        Index("ix_agent_events_timestamp", "timestamp"),
     )
 
     agent_id: Mapped[str] = mapped_column(

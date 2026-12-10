@@ -14,7 +14,17 @@ from datetime import datetime
 from typing import Optional
 
 import numpy as np
-from scipy import stats as scipy_stats
+
+
+class _LazyScipyStats:
+    """Defers `import scipy.stats` (~70 MB, ~1.5 s) until first attribute use."""
+
+    def __getattr__(self, name):
+        from scipy import stats
+        return getattr(stats, name)
+
+
+scipy_stats = _LazyScipyStats()
 
 
 class AdversarialDetector:
