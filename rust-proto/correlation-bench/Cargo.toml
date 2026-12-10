@@ -1,0 +1,16 @@
+[package]
+name = "correlation-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Throwaway benchmark: Rust vs Python for AEGIS-style log parsing + threshold/window correlation. Not production code."
+
+[dependencies]
+regex = "1"
+aho-corasick = "1"
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
