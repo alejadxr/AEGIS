@@ -138,3 +138,8 @@ pi-deploy/*
 !pi-deploy/newsyslog/
 !pi-deploy/utils/
 !pi-deploy/web-server-logger.py
+
+# Rust prototypes: build output and generated benchmark inputs
+rust-proto/**/target/
+rust-proto/correlation-bench/events.log
+rust-proto/correlation-bench/rules.json
