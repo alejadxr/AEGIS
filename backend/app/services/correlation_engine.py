@@ -14,6 +14,7 @@ import re
 import socket
 import time
 import uuid
+from bisect import bisect_left
 from collections import deque, defaultdict
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -3678,6 +3679,131 @@ async def _escalate_incident(db: Any, incident: Any, rule: dict, alert_data: dic
 
 
 # ---------------------------------------------------------------------------
+# Sliding-window count index
+# ---------------------------------------------------------------------------
+#
+# A `count_threshold` rule asks "how many events in the window, of my type,
+# passing my filter, in the triggering event's group, are newer than
+# now - time_window_seconds?". Answering that by walking the whole 10k-event
+# window cost ~7 ms per walk and ran once per count rule whose filter the
+# current event passed; it was ~85% of the engine's CPU under ordinary traffic
+# (measured with scripts/bench_correlation.py).
+#
+# The index below keeps, per count rule and group key, the timestamps of the
+# window events that rule would have matched, in arrival order. It is a pure
+# function of (window contents, rule): events enter when they enter the window
+# and leave exactly when the window's maxlen drops them, so a bisect over the
+# timestamps gives the same count the scan did, in O(log n). Nothing is pruned
+# by time — only by window eviction — so a check made with an older `now`
+# (interleaved evaluate() calls across an await) sees what the scan saw.
+
+# Bucket key for rules with no group_by: the scan counted every event for
+# those, whatever the triggering event's own group key (host_only events).
+_ALL_GROUPS = object()
+
+
+class _CountBucket:
+    """Timestamps (+ optional unique_field values) of one (rule, group) in
+    window order. `head` skips entries already evicted from the window."""
+
+    __slots__ = ("tss", "uvals", "head", "ordered", "owner", "key")
+
+    def __init__(self, owner: dict, key: Any, track_unique: bool):
+        self.tss: list[float] = []
+        self.uvals: Optional[list] = [] if track_unique else None
+        self.head = 0
+        # False once a timestamp arrived out of order (wall clock stepped
+        # back): bisect is then invalid and counting falls back to a scan of
+        # this bucket only.
+        self.ordered = True
+        self.owner = owner
+        self.key = key
+
+    def add(self, ts: float, uval: Any) -> None:
+        tss = self.tss
+        if self.ordered and len(tss) > self.head and ts < tss[-1]:
+            self.ordered = False
+        tss.append(ts)
+        if self.uvals is not None:
+            self.uvals.append(uval)
+
+    def evict_oldest(self) -> None:
+        self.head += 1
+        n = len(self.tss)
+        if self.head >= n:
+            if self.owner.get(self.key) is self:
+                del self.owner[self.key]
+            return
+        if self.head >= 256 and self.head * 2 >= n:
+            del self.tss[:self.head]
+            if self.uvals is not None:
+                del self.uvals[:self.head]
+            self.head = 0
+            if not self.ordered:
+                tss = self.tss
+                self.ordered = all(tss[i] <= tss[i + 1] for i in range(len(tss) - 1))
+
+    def _start(self, cutoff: float) -> int:
+        return bisect_left(self.tss, cutoff, self.head)
+
+    def count(self, cutoff: float) -> int:
+        tss = self.tss
+        if self.ordered:
+            return len(tss) - self._start(cutoff)
+        return sum(1 for i in range(self.head, len(tss)) if tss[i] >= cutoff)
+
+    def distinct(self, cutoff: float) -> int:
+        tss, uvals = self.tss, self.uvals
+        start = self._start(cutoff) if self.ordered else self.head
+        values = set()
+        for i in range(start, len(tss)):
+            if tss[i] >= cutoff:
+                v = uvals[i]
+                if v is not None:
+                    values.add(v)
+        return len(values)
+
+
+class _RuleCountIndex:
+    """Per count-rule state: group key -> _CountBucket."""
+
+    __slots__ = (
+        "rule", "cond", "event_type", "filter", "group_by", "unique_field",
+        "buckets", "last_tick", "last_event", "last_key",
+    )
+
+    def __init__(self, rule: Any, cond: Any):
+        self.rule = rule  # strong ref: keeps id(rule) from being reused
+        self.cond = cond
+        self.event_type = cond.get("event_type")
+        self.filter = cond.get("filter", {})
+        self.group_by = cond.get("group_by")
+        self.unique_field = cond.get("unique_field")
+        self.buckets: dict = {}
+        # Cache of the most recent ingest, so _check_rule does not evaluate
+        # the same filter on the same event a second time.
+        self.last_tick = -1
+        self.last_event: Any = None
+        self.last_key: Any = None
+
+    def key_for(self, event: dict) -> Any:
+        """Bucket key for `event`, or None when the rule's filter rejects it."""
+        if self.filter and not _matches_filter(event, self.filter):
+            return None
+        if self.group_by is None:
+            return _ALL_GROUPS
+        return CorrelationEngine._resolve_group_key(event, self.group_by)
+
+    def add(self, key: Any, ts: float, event: dict, members: list) -> None:
+        bucket = self.buckets.get(key)
+        if bucket is None:
+            bucket = _CountBucket(self.buckets, key, self.unique_field is not None)
+            self.buckets[key] = bucket
+        bucket.add(ts, event.get(self.unique_field) if self.unique_field is not None else None)
+        members.append(bucket)
+
+
+# ---------------------------------------------------------------------------
 # CorrelationEngine
 # ---------------------------------------------------------------------------
 
@@ -3697,6 +3823,8 @@ class CorrelationEngine:
     MAX_EVENTS = 10_000
     # Minimum seconds between re-firing the same rule for the same group key.
     COOLDOWN_SECONDS = 60
+    _FIRED_PRUNE_MIN = 2048
+    _fired_prune_at = _FIRED_PRUNE_MIN  # instance value set in __init__
 
     def __init__(self):
         self._window: deque[tuple[float, dict]] = deque(maxlen=self.MAX_EVENTS)
@@ -3803,6 +3931,14 @@ class CorrelationEngine:
         self._report_unknown_chain_legs()
 
         self._fired: dict[tuple[str, str], float] = {}  # (rule_id, group_key) → last_fired_ts
+        # Size at which _check_rule next rebuilds _fired. It used to be a fixed
+        # 2048, so once more than 2048 entries survived a rebuild (a storm of
+        # distinct attacker IPs) EVERY count-rule check rebuilt the whole dict.
+        # After each rebuild the mark moves to twice what survived: amortised
+        # O(1) per check instead of O(len(_fired)).
+        self._fired_prune_at = self._FIRED_PRUNE_MIN
+        # Sliding-window count index (see _RuleCountIndex). Built lazily.
+        self._ci_reset()
         self._chain_fired: dict[tuple[str, str], float] = {}  # chain cooldowns
         # Track sigma rule firings per group key for chain evaluation.
         # key: (rule_id, group_key) -> deque of timestamps when rule fired.
@@ -4008,6 +4144,10 @@ class CorrelationEngine:
         )
         # _fired / _chain_fired — float-ts values. Keep 2x the base cooldown.
         evicted += prune_stale_ts_map(self._fired, self.COOLDOWN_SECONDS * 2, now)
+        self._fired_prune_at = max(self._FIRED_PRUNE_MIN, 2 * len(self._fired))
+        # Count-index states for rules that are no longer loaded.
+        self._ci_check_window()
+        self._ci_sync_registry()
         evicted += prune_stale_ts_map(
             self._chain_fired, self.COOLDOWN_SECONDS * 10, now
         )
@@ -4047,7 +4187,7 @@ class CorrelationEngine:
         evaluates chain rules, and triggers fast_triage pipeline.
         """
         ts = _now_ts()
-        self._window.append((ts, event))
+        members = self._window_append(ts, event)
         self._stats["events_processed"] += 1
         self._stats["last_event_at"] = datetime.utcnow().isoformat()
 
@@ -4075,6 +4215,11 @@ class CorrelationEngine:
             extra = self._rules_by_type.get(_alias)
             if extra:
                 candidates = candidates + extra
+        # Feed the count index BEFORE any rule is checked, and for every
+        # candidate regardless of enabled/trusted: the window scan this
+        # replaces counted every event in the window, including ones a
+        # disabled rule or a trusted-process skip never looked at.
+        self._ci_ingest(candidates, ts, event, members)
         trusted = bool(event.get("trusted_by"))
         for rule in candidates:
             if not rule.get("enabled", True):
@@ -4204,6 +4349,7 @@ class CorrelationEngine:
         # Keep the O(1) dispatch index in sync.
         et = new_rule["condition"]["event_type"]
         self._rules_by_type.setdefault(et, []).append(new_rule)
+        self._ci_dirty = True  # index mutated in place: refresh registry
         self._stats["custom_rules"] += 1
         logger.info(f"Correlation rule added: {new_rule['id']}")
         return deepcopy(new_rule)
@@ -4235,6 +4381,131 @@ class CorrelationEngine:
 
     def list_chain_rules(self) -> list[dict]:
         return deepcopy(self._chain_rules)
+
+    # ------------------------------------------------------------------
+    # Sliding-window count index maintenance
+    # ------------------------------------------------------------------
+
+    def _ci_reset(self) -> None:
+        """Drop every count-index state; they are rebuilt from the window on
+        demand. Also the recovery path when the window was touched directly."""
+        self._ci_rules: dict[int, _RuleCountIndex] = {}
+        # One list per window entry (same order): the buckets that entry was
+        # added to, so eviction from the window evicts it from them.
+        self._ci_members: deque[list] = deque([] for _ in self._window)
+        self._ci_window_ref = self._window
+        self._ci_last_entry = self._window[-1] if self._window else None
+        self._ci_tick = 0
+        self._ci_index_ref: Any = None
+        self._ci_registered: set[int] = set()
+        self._ci_dirty = True
+
+    def _ci_check_window(self) -> None:
+        w = self._window
+        # getattr: some callers build the engine with __new__ and set only the
+        # attributes they need, skipping __init__.
+        if (w is not getattr(self, "_ci_window_ref", None)
+                or len(w) != len(self._ci_members)
+                or (w[-1] is not self._ci_last_entry if w else self._ci_last_entry is not None)):
+            self._ci_reset()
+
+    def _ci_sync_registry(self) -> None:
+        """Track which loaded rules are count rules; forget states of rules
+        that left the dispatch index (remove_rule, rule authoring, reload)."""
+        if self._rules_by_type is self._ci_index_ref and not self._ci_dirty:
+            return
+        registered: set[int] = set()
+        for filed_under, lst in self._rules_by_type.items():
+            for rule in lst:
+                try:
+                    cond = rule["condition"]
+                    # Only a rule filed under its own event_type receives, as a
+                    # candidate, every event the scan would have counted for
+                    # it. Anything else keeps the scan.
+                    if (cond is not None and "count_threshold" in cond
+                            and cond.get("event_type") == filed_under):
+                        registered.add(id(rule))
+                except Exception:
+                    continue
+        for rid in [k for k in self._ci_rules if k not in registered]:
+            del self._ci_rules[rid]
+        self._ci_registered = registered
+        self._ci_index_ref = self._rules_by_type
+        self._ci_dirty = False
+
+    def _window_append(self, ts: float, event: dict) -> list:
+        """Append to the window, evicting the oldest entry from the count
+        index exactly when the deque's maxlen drops it. Returns the entry's
+        bucket-membership list."""
+        self._ci_check_window()
+        w = self._window
+        members = self._ci_members
+        if w.maxlen is not None and len(w) >= w.maxlen:
+            for bucket in members.popleft():
+                bucket.evict_oldest()
+        entry = (ts, event)
+        w.append(entry)
+        self._ci_last_entry = entry
+        mine: list = []
+        members.append(mine)
+        self._ci_tick += 1
+        return mine
+
+    def _ci_index_for(self, rule: Any, cond: Any) -> _RuleCountIndex:
+        idx = self._ci_rules.get(id(rule))
+        if idx is not None and idx.rule is rule and idx.cond is cond:
+            return idx
+        # New (or replaced) rule: build its buckets from the whole window,
+        # which is what the scan would have counted.
+        idx = _RuleCountIndex(rule, cond)
+        et = idx.event_type
+        for (ts, ev), mine in zip(self._window, self._ci_members):
+            if not _event_type_satisfies(ev.get("event_type", ""), et):
+                continue
+            key = idx.key_for(ev)
+            if key is not None:
+                idx.add(key, ts, ev, mine)
+        if self._window:
+            last_ev = self._window[-1][1]
+            idx.last_tick = self._ci_tick
+            idx.last_event = last_ev
+            idx.last_key = (
+                idx.key_for(last_ev)
+                if _event_type_satisfies(last_ev.get("event_type", ""), et) else None
+            )
+        self._ci_rules[id(rule)] = idx
+        return idx
+
+    def _ci_ingest(self, candidates: list, ts: float, event: dict, members: list) -> None:
+        self._ci_sync_registry()
+        registered = self._ci_registered
+        tick = self._ci_tick
+        for rule in candidates:
+            if id(rule) not in registered:
+                continue
+            idx = self._ci_index_for(rule, rule["condition"])
+            if idx.last_tick == tick and idx.last_event is event:
+                continue  # already counted (fresh backfill / duplicate candidate)
+            key = (
+                idx.key_for(event)
+                if _event_type_satisfies(event.get("event_type", ""), idx.event_type)
+                else None
+            )
+            idx.last_tick = tick
+            idx.last_event = event
+            idx.last_key = key
+            if key is not None:
+                idx.add(key, ts, event, members)
+
+    def _count_index(self, rule: Any, cond: Any) -> Optional[_RuleCountIndex]:
+        """The live count index for `rule`, or None when the rule is not in
+        the dispatch index (then nothing keeps an index current for it and the
+        caller scans the window instead)."""
+        self._ci_check_window()
+        self._ci_sync_registry()
+        if id(rule) not in self._ci_registered:
+            return None
+        return self._ci_index_for(rule, cond)
 
     # ------------------------------------------------------------------
     # Internal evaluation logic
@@ -4303,15 +4574,23 @@ class CorrelationEngine:
 
         # Apply top-level field filter (if present)
         top_filter = cond.get("filter", {})
-        if top_filter and not _matches_filter(event, top_filter):
-            return False
+        has_threshold = "count_threshold" in cond
+        idx = self._count_index(rule, cond) if has_threshold else None
+        if top_filter:
+            if (idx is not None and idx.last_tick == self._ci_tick
+                    and idx.last_event is event):
+                # evaluate() just ran this filter on this event to index it.
+                if idx.last_key is None:
+                    return False
+            elif not _matches_filter(event, top_filter):
+                return False
 
         # v1.6.4: per-rule cooldown matched to attack class. Falls back to the
         # legacy class-level COOLDOWN_SECONDS only when the rule omits one.
         rule_cooldown = cond.get("cooldown_seconds", self.COOLDOWN_SECONDS)
 
         # Rules with no count_threshold fire immediately (single-event match)
-        if "count_threshold" not in cond:
+        if not has_threshold:
             # Even single-shot rules respect cooldown to avoid duplicate
             # incidents from a burst of identical events.
             group_by = cond.get("group_by")
@@ -4335,9 +4614,10 @@ class CorrelationEngine:
         # Cooldown check: avoid re-firing the same rule for the same group too rapidly
         cooldown_key = (rule["id"], group_key)
         # v1.6.3.2: TTL eviction so _fired can't grow unbounded under storms.
-        if len(self._fired) > 2048:
+        if len(self._fired) > self._fired_prune_at:
             stale_cutoff = now - max(rule_cooldown, self.COOLDOWN_SECONDS) * 4
             self._fired = {k: v for k, v in self._fired.items() if v >= stale_cutoff}
+            self._fired_prune_at = max(self._FIRED_PRUNE_MIN, 2 * len(self._fired))
         last_fired = self._fired.get(cooldown_key, 0)
         # v1.6.4: cooldown=0 means "always fire" (used by ssh_honeypot_attempt
         # and chain rules where every event is signal).
@@ -4346,20 +4626,30 @@ class CorrelationEngine:
 
         # Count matching events within the time window
         cutoff = now - window_secs
-        matching_events = [
-            ev for ts, ev in self._window
-            if ts >= cutoff
-            and _event_type_satisfies(ev.get("event_type", ""), event_type)
-            and self._group_matches(ev, group_by, group_key)
-            and (not top_filter or _matches_filter(ev, top_filter))
-        ]
-
-        if unique_field:
-            # Count distinct values of unique_field
-            unique_values = {ev.get(unique_field) for ev in matching_events if ev.get(unique_field) is not None}
-            count = len(unique_values)
+        if idx is not None:
+            # Same answer as the scan below, read from the count index.
+            bucket = idx.buckets.get(_ALL_GROUPS if group_by is None else group_key)
+            if bucket is None:
+                count = 0
+            elif unique_field:
+                count = bucket.distinct(cutoff)
+            else:
+                count = bucket.count(cutoff)
         else:
-            count = len(matching_events)
+            matching_events = [
+                ev for ts, ev in self._window
+                if ts >= cutoff
+                and _event_type_satisfies(ev.get("event_type", ""), event_type)
+                and self._group_matches(ev, group_by, group_key)
+                and (not top_filter or _matches_filter(ev, top_filter))
+            ]
+
+            if unique_field:
+                # Count distinct values of unique_field
+                unique_values = {ev.get(unique_field) for ev in matching_events if ev.get(unique_field) is not None}
+                count = len(unique_values)
+            else:
+                count = len(matching_events)
 
         if count >= threshold:
             self._fired[cooldown_key] = now
