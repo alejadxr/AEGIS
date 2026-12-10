@@ -1,7 +1,7 @@
 """index agent_events.timestamp for the retention purge
 
-Revision ID: e6a3b9d24f58
-Revises: d5f2a8c13e47
+Revision ID: f7b4c0e35a69
+Revises: e6a3b9d24f58
 Create Date: 2026-12-10 00:00:00.000000
 
 The only index on agent_events is (agent_id, category, timestamp), which cannot
@@ -15,8 +15,8 @@ from typing import Sequence, Union
 
 from alembic import op
 
-revision: str = "e6a3b9d24f58"
-down_revision: Union[str, None] = "d5f2a8c13e47"
+revision: str = "f7b4c0e35a69"
+down_revision: Union[str, None] = "e6a3b9d24f58"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

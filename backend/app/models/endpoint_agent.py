@@ -76,7 +76,7 @@ class AgentEvent(Base, UUIDMixin):
     __table_args__ = (
         Index("ix_agent_events_agent_cat_ts", "agent_id", "category", "timestamp"),
         # Serves the retention purge (timestamp < cutoff across all agents);
-        # created in prod by alembic e6a3b9d24f58.
+        # created in prod by alembic f7b4c0e35a69 (CREATE INDEX CONCURRENTLY, run by hand at deploy: create_all never adds it to the existing table).
         Index("ix_agent_events_timestamp", "timestamp"),
     )
 
