@@ -18,6 +18,15 @@ if [ -z "${AEGIS_IPTABLES:-}" ]; then
   export AEGIS_IPTABLES
   echo "aegis-firewall: host firewall backend is ${AEGIS_IPTABLES##*-} (legacy rules=${legacy:-0}, nft rules=${nft:-0})"
 fi
+# IPv6 follows the same backend as IPv4.
+if [ -z "${AEGIS_IP6TABLES:-}" ]; then
+  case "$AEGIS_IPTABLES" in
+    *legacy) AEGIS_IP6TABLES=/usr/sbin/ip6tables-legacy ;;
+    *nft)    AEGIS_IP6TABLES=/usr/sbin/ip6tables-nft ;;
+    *)       AEGIS_IP6TABLES=/usr/sbin/ip6tables ;;
+  esac
+  export AEGIS_IP6TABLES
+fi
 
 if ! "$AEGIS_IPTABLES" -S INPUT >/dev/null 2>&1; then
   echo "aegis-firewall: cannot manage iptables with $AEGIS_IPTABLES." >&2

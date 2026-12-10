@@ -64,6 +64,10 @@ ATTACKERS_MAX = 1000  # Max tracked attackers
 # Set AEGIS_BLOCK_MIN_ATTEMPTS=1 to restore the pre-2026-10-19 behaviour.
 BLOCK_MIN_ATTEMPTS = max(1, int(os.getenv("AEGIS_BLOCK_MIN_ATTEMPTS", "2")))
 IPTABLES = os.getenv("AEGIS_IPTABLES", "/usr/sbin/iptables").strip() or "/usr/sbin/iptables"
+# IPv6 addresses go to ip6tables. iptables rejects them ("host/network not
+# found"), so every IPv6 block used to fail with a 500 and never reached the
+# blocklist that the sites read. IPv4 handling is unchanged.
+IP6TABLES = os.getenv("AEGIS_IP6TABLES", "/usr/sbin/ip6tables").strip() or "/usr/sbin/ip6tables"
 
 
 def _privileged(cmd: list[str]) -> list[str]:
@@ -97,7 +101,53 @@ _SAFE_NETWORKS = [
     _TAILSCALE_NET,
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fe80::/10"),
+    # Tailscale's IPv6 range, the counterpart of 100.64.0.0/10 above.
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+    # Unique local IPv6 (the IPv6 equivalent of the RFC 1918 ranges).
+    ipaddress.ip_network("fc00::/7"),
 ]
+
+# This host's own global IPv6 prefixes (normally one /64 handed out by the
+# router to the whole LAN). The people behind this gateway reach the public
+# sites from addresses in it, and it is assigned dynamically, so it is looked
+# up from the interfaces instead of configured: blocking it would lock the
+# site's own users out over IPv6, the same failure as blocking the office's
+# public IPv4 address.
+_OWN_V6_REFRESH_S = 300.0
+_own_v6_cache: dict = {"at": 0.0, "nets": ()}
+
+
+def _own_ipv6_networks() -> tuple:
+    now = time.time()
+    if now - _own_v6_cache["at"] < _OWN_V6_REFRESH_S:
+        return _own_v6_cache["nets"]
+    nets = set()
+    try:
+        out = subprocess.run(["ip", "-o", "-6", "addr", "show", "scope", "global"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if "inet6" not in parts:
+                continue
+            iface = ipaddress.ip_interface(parts[parts.index("inet6") + 1])
+            ip6 = iface.ip
+            # Skip what is not a public, router-assigned prefix: link-local,
+            # unique-local (Tailscale lives in fd7a::), loopback, multicast.
+            if (iface.version != 6 or ip6.is_link_local or ip6.is_loopback or ip6.is_multicast
+                    or ip6 in ipaddress.ip_network("fc00::/7")):
+                continue
+            # A /128 (e.g. a VPN address) still means "this site": widen it to
+            # the /64 it belongs to, which is what the LAN shares.
+            prefix = max(iface.network.prefixlen, 0)
+            nets.add(iface.network if prefix <= 64 else
+                     ipaddress.ip_network(f"{iface.ip}/64", strict=False))
+    except Exception as exc:  # no `ip`, macOS, container without it
+        logger.debug(f"could not read own IPv6 prefixes: {exc}")
+        nets = set(_own_v6_cache["nets"])   # keep the last good answer
+    _own_v6_cache.update(at=now, nets=tuple(nets))
+    if nets:
+        logger.info("own IPv6 prefixes (never blocked): %s", ", ".join(map(str, sorted(nets, key=str))))
+    return _own_v6_cache["nets"]
 
 # Shared secret for the Mac Pro <-> Pi firewall channel (B5 / P0-12). See the
 # _enforce_shared_secret middleware below for the optional-accept/enforce
@@ -566,8 +616,10 @@ def _is_safe_ip(ip: str) -> bool:
     if addr.is_loopback or addr.is_link_local or addr.is_multicast:
         return True
     for net in _SAFE_NETWORKS:
-        if addr in net:
+        if addr.version == net.version and addr in net:
             return True
+    if addr.version == 6 and any(addr in net for net in _own_ipv6_networks()):
+        return True
     return False
 
 
@@ -586,9 +638,16 @@ def _validate_ip(ip: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _run_iptables(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    """Run an iptables command with sudo."""
-    cmd = _privileged([IPTABLES] + list(args))
+def _is_v6(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip).version == 6
+    except ValueError:
+        return False
+
+
+def _run_iptables(*args: str, check: bool = True, v6: bool = False) -> subprocess.CompletedProcess:
+    """Run iptables (or ip6tables with v6=True) with sudo."""
+    cmd = _privileged([IP6TABLES if v6 else IPTABLES] + list(args))
     logger.debug(f"Running: {' '.join(cmd)}")
     return subprocess.run(cmd, capture_output=True, text=True, check=check, timeout=10)
 
@@ -598,7 +657,7 @@ def _ip_is_blocked(ip: str) -> bool:
     # Exact rule check. A substring test ("203.0.113.4" in a line that holds
     # 203.0.113.40) reported a different, already-blocked address as this one,
     # so the block was skipped while the caller was told it succeeded.
-    result = _run_iptables("-C", "INPUT", "-s", ip, "-j", "DROP", check=False)
+    result = _run_iptables("-C", "INPUT", "-s", ip, "-j", "DROP", check=False, v6=_is_v6(ip))
     return result.returncode == 0
 
 
@@ -608,8 +667,9 @@ def block_ip(ip: str) -> bool:
         logger.info(f"IP {ip} already blocked, skipping iptables insert")
         return True
     try:
-        _run_iptables("-I", "INPUT", "-s", ip, "-j", "DROP")
-        _run_iptables("-I", "FORWARD", "-s", ip, "-j", "DROP")
+        v6 = _is_v6(ip)
+        _run_iptables("-I", "INPUT", "-s", ip, "-j", "DROP", v6=v6)
+        _run_iptables("-I", "FORWARD", "-s", ip, "-j", "DROP", v6=v6)
         logger.info(f"Blocked IP: {ip}")
         return True
     except subprocess.CalledProcessError as e:
@@ -626,7 +686,7 @@ def unblock_ip(ip: str) -> bool:
     # Remove all matching rules (there might be duplicates)
     for chain in ("INPUT", "FORWARD"):
         while True:
-            result = _run_iptables("-D", chain, "-s", ip, "-j", "DROP", check=False)
+            result = _run_iptables("-D", chain, "-s", ip, "-j", "DROP", check=False, v6=_is_v6(ip))
             if result.returncode != 0:
                 break
             removed = True
@@ -653,6 +713,23 @@ def list_blocked_ips() -> list[str]:
                         blocked.append(ip)
                 except ValueError:
                     continue
+    # IPv6 rules live in ip6tables. Parsed from -S, whose format is stable:
+    # "-A INPUT -s 2001:db8::1/128 -j DROP". Only exact single-address DROP
+    # rules count, never a range somebody else added.
+    try:
+        result6 = _run_iptables("-S", "INPUT", check=False, v6=True)
+        for line in (result6.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 6 and parts[0] == "-A" and parts[2] == "-s" and parts[4] == "-j" \
+                    and parts[5] == "DROP" and parts[3].endswith("/128"):
+                try:
+                    ip = str(ipaddress.ip_address(parts[3][:-4]))
+                except ValueError:
+                    continue
+                if ip not in blocked:
+                    blocked.append(ip)
+    except Exception as exc:  # ip6tables missing: IPv4 listing still stands
+        logger.debug(f"ip6tables listing failed: {exc}")
     return blocked
 
 

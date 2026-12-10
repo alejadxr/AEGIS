@@ -20,11 +20,21 @@ class FakeIptables:
         self.rules: set[str] = set()
         self.fail_delete = False
 
-    def __call__(self, *args, check=True):
+    def __call__(self, *args, check=True, v6=False):
         out = ""
         rc = 0
-        if args[:3] == ("-L", "INPUT", "-n"):
-            out = "\n".join(f"DROP all -- {ip} 0.0.0.0/0" for ip in sorted(self.rules))
+        addr = args[3] if len(args) > 3 else ""
+        if args[0] in ("-C", "-I", "-D") and (":" in addr) != v6:
+            # Like the real tools: iptables rejects an IPv6 address and
+            # ip6tables an IPv4 one ("host/network not found").
+            if check:
+                raise subprocess.CalledProcessError(2, args, stderr="host/network not found")
+            return subprocess.CompletedProcess(args, 2, stdout="", stderr="host/network not found")
+        if args[:3] == ("-L", "INPUT", "-n") and not v6:
+            out = "\n".join(f"DROP all -- {ip} 0.0.0.0/0" for ip in sorted(self.rules) if ":" not in ip)
+        elif args[:2] == ("-S", "INPUT") and v6:
+            out = "\n".join(["-P INPUT ACCEPT"] + [f"-A INPUT -s {ip}/128 -j DROP"
+                                                    for ip in sorted(self.rules) if ":" in ip])
         elif args[0] == "-C":
             # `iptables -C INPUT -s <ip> -j DROP`: exit 0 only for that exact rule.
             rc = 0 if (args[1] == "INPUT" and args[3] in self.rules) else 1
@@ -156,3 +166,60 @@ def test_blocking_an_address_that_is_a_prefix_of_a_blocked_one_inserts_its_own_r
     assert main.block_ip("203.0.113.4") is True
     assert fw.rules == {"203.0.113.40", "203.0.113.4"}
     assert main._ip_is_blocked("203.0.113.4") is True
+
+
+def test_ipv6_block_goes_to_ip6tables_and_is_listed(env):
+    """IPv6 blocks used to fail with a 500 (iptables rejects them) and never
+    reached /blocked, which the sites read."""
+    client, fake, _ = env
+    r = client.post("/block", json={"ip": "2001:db8:5::7", "reason": "sql_injection", "force": True})
+    assert r.status_code == 200, r.text
+    assert "2001:db8:5::7" in fake.rules
+    assert "2001:db8:5::7" in client.get("/blocked").json()["blocked"]
+    # IPv4 keeps working exactly as before, side by side.
+    assert client.post("/block", json={"ip": "203.0.113.70", "reason": "sql_injection",
+                                       "force": True}).status_code == 200
+    assert {"2001:db8:5::7", "203.0.113.70"} <= set(client.get("/blocked").json()["blocked"])
+    assert client.delete("/block/2001:db8:5::7").status_code == 200
+    assert "2001:db8:5::7" not in fake.rules
+    assert "2001:db8:5::7" not in client.get("/blocked").json()["blocked"]
+
+
+def test_ipv6_block_survives_restart_from_the_persistent_file(env):
+    client, fake, _ = env
+    client.post("/block", json={"ip": "2001:db8:5::8", "reason": "sql_injection", "force": True})
+    fake.rules.clear()                      # reboot: kernel rules gone
+    main._restore_iptables_rules()
+    assert "2001:db8:5::8" in fake.rules
+
+
+@pytest.mark.parametrize("ip", ["fd7a:115c:a1e0::5c35:1e14", "fd00::1", "fe80::1", "::1"])
+def test_tailscale_ula_and_local_ipv6_are_never_blocked(env, ip):
+    client, fake, _ = env
+    r = client.post("/block", json={"ip": ip, "reason": "sql_injection", "force": True})
+    assert r.status_code == 403 and ip not in fake.rules
+
+
+def test_the_sites_own_ipv6_prefix_is_never_blocked(env, monkeypatch):
+    """The LAN behind the gateway shares the router-assigned /64."""
+    import ipaddress
+    client, fake, _ = env
+    monkeypatch.setattr(main, "_own_ipv6_networks",
+                        lambda: (ipaddress.ip_network("2001:db8:a600::/64"),))
+    r = client.post("/block", json={"ip": "2001:db8:a600::1234", "reason": "sql_injection", "force": True})
+    assert r.status_code == 403 and "2001:db8:a600::1234" not in fake.rules
+    # Outside the prefix it blocks normally.
+    assert client.post("/block", json={"ip": "2001:db8:a601::1", "reason": "sql_injection",
+                                       "force": True}).status_code == 200
+
+
+def test_own_prefix_detection_reads_global_addresses_only(monkeypatch):
+    import ipaddress
+    out = ("2: eth0    inet6 2001:db8:a600:0:1:2:3:4/64 scope global dynamic noprefixroute\n"
+           "3: tailscale0    inet6 fd7a:115c:a1e0::5c35:1e14/128 scope global\n"
+           "4: wg0    inet6 2001:db8:77::9/128 scope global\n")
+    monkeypatch.setattr(main.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=out, stderr=""))
+    monkeypatch.setitem(main._own_v6_cache, "at", 0.0)
+    nets = set(main._own_ipv6_networks())
+    assert nets == {ipaddress.ip_network("2001:db8:a600::/64"), ipaddress.ip_network("2001:db8:77::/64")}
