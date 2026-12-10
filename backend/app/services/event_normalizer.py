@@ -510,6 +510,116 @@ PATTERNS: tuple[LogPattern, ...] = (
 
 
 # ---------------------------------------------------------------------------
+# Cheap pre-filter for the narrow IOC / CVE signatures
+# ---------------------------------------------------------------------------
+# Almost every line matches none of the ~30 narrow signatures above, yet each
+# one cost a regex scan. For each of them this table lists literals of which AT
+# LEAST ONE must appear (lower-cased) in any line the regex can match. When
+# none of the literals occurs in the line the regex is skipped; when one does,
+# the regex runs exactly as before, so the result is identical and first-hit
+# order is preserved. Patterns NOT listed here (the generic sql/xss/traversal/
+# cmd/scanner/auth/5xx ones and anything added later) are always run.
+# Lines with non-ASCII characters bypass the gate entirely because Unicode
+# case folding in `re` (e.g. U+017F matching "s") is wider than str.lower().
+# (`_GENERIC_GATES` below does the same for the costly generic signatures.)
+_PREFILTER_LITERALS: dict[str, tuple[str, ...]] = {
+    "npm_supply_chain_worm": (
+        "0xfc4a4858bafef54d1b1d7697bfb5c52f4c166976", "stealthproxycontrol",
+        "checkethereumw", "runmask", "newdlocal", "updatenet.work", "npmjs.help",
+        "/tmp/bun_", "setup.mjs", "preinstall", "postinstall",
+    ),
+    "mastra_easyday_c2": ("23.254.164.",),
+    "nodeipc_azure_c2": ("azurestaticprovider.net", "37.16.75.69"),
+    "shai_hulud_miasma_anthropic_spoof": ("api.anthropic.com/v1/api",),
+    "solana_fakefix_telegram": ("api.telegram.org/bot",),
+    "fortibleed_ioc_ip": ("85.11.187.8",),
+    "shai_hulud_hades_firedalazer": ("firedalazer",),
+    "checkpoint_qilin_c2": ("45.77.149.152", "209.182.225.136", "38.60.157.139"),
+    "ayysshush_asus_c2": (
+        "101.99.91.151", "101.99.94.173", "79.141.163.179", "111.90.146.237", ":53282",
+    ),
+    "teampcp_typosquat_c2_domain": ("scan.aquasecurtiy.org", "models.litellm.cloud"),
+    "teampcp_c2_infrastructure_ip": (
+        "45.148.10.", "83.142.209.", "44.252.85.168", "67.217.57.240", "157.20.182.49",
+    ),
+    "axios_sfrclak_c2": ("sfrclak.com", "142.11.206.73"),
+    "prinz_eugen_ransomware": (".prinzeugen",),
+    "shinysp1d3r_ransomware": (".shinysp1d3r",),
+    "marimo_terminal_rce": ("/terminal/ws", "/marimo/terminal"),
+    "jce_joomla_rce": ("option=com_jce",),
+    "mirasvit_cachewarmer_deser": ("cachewarmer=",),
+    "ivanti_sentry_cmdinject": ("commandexec",),
+    "litellm_mcp_cmdinject": ("/mcp-rest/test/",),
+    "splunk_postgres_recovery_rce": ("/splunkd/__raw/v1/postgres/recovery/",),
+    "sglang_rerank_ssti": ("/v1/rerank",),
+    "aver_ptc_cgi_rce": ("cgi-bin/",),
+    "panos_globalprotect_bypass": ("/ssl-vpn/",),
+    "cpanel_whm_crlf": ("whostmgrsession=",),
+    "drupal_jsonapi_sqli": ("/jsonapi/",),
+    "ghost_content_api_sqli": ("/ghost/api/",),
+    "litellm_bearer_sqli": ("bearer",),
+    "nextjs_ws_ssrf": ("websocket",),
+    "schneider_saitel_traversal": ("saitel",),
+    "hf_malicious_model": ("huggingface", "trust_remote_code"),
+}
+
+_GATE_LITERALS: tuple[str, ...] = tuple(
+    dict.fromkeys(lit for lits in _PREFILTER_LITERALS.values() for lit in lits)
+)
+
+# The generic signatures are costly (alternations, IGNORECASE) and run on every
+# line. Each entry is a tuple of "terms": a str (that literal must occur) or a
+# tuple of str (ALL of them must occur). The regex can only match when at least
+# one term is satisfied, so a line satisfying none skips it. Each list was
+# derived from EVERY alternative of the regex (see the comments).
+_GENERIC_GATES: dict[str, tuple] = {
+    # union select | or 1=1 | ;select | drop table | information_schema | %27 |
+    # <word> ... -- at EOL | '<ws>OR<ws>' | UNION SELECT | OR 1=1
+    "sql_injection": (
+        "union", "select", "drop", "information_schema", "%27", "--", "'",
+        ("or", "="),
+    ),
+    # <script | alert( | onerror= | onload= | javascript: | <img src=x | <svg onload | document.cookie
+    "xss_attempt": (
+        "<script", "alert", "onerror", "onload", "javascript:", "<img", "<svg",
+        "document.cookie",
+    ),
+    # ;<ws>cat /etc | |whoami | &&id | `id` | $(id) | ;<ws>ls<ws> | |cat | exec(
+    "cmd_injection": (";", "cat", "whoami", "&&", "`id`", "$(id)", "exec"),
+    # pure literal alternation
+    "scanner_detect": (
+        "nmap", "nikto", "sqlmap", "masscan", "gobuster", "dirbuster", "wfuzz",
+        "nuclei", "zgrab", "hydra", "burpsuite", "/sdk", "/evox", "/hnap1",
+    ),
+}
+
+
+# PATTERNS without the narrow IOC signatures, in the same relative order. Used
+# when the IOC gate is closed so those ~30 entries are not even iterated.
+_NON_IOC_PATTERNS: tuple[LogPattern, ...] = tuple(
+    p for p in PATTERNS if p.name not in _PREFILTER_LITERALS
+)
+
+
+def _terms_hit(terms: tuple, low: str) -> bool:
+    for term in terms:
+        if isinstance(term, str):
+            if term in low:
+                return True
+        elif all(t in low for t in term):
+            return True
+    return False
+
+
+def _ioc_gate_open(low: str) -> bool:
+    """True when any narrow IOC signature could match the lower-cased line."""
+    for lit in _GATE_LITERALS:
+        if lit in low:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Parsing helpers
 # ---------------------------------------------------------------------------
 
@@ -1166,7 +1276,18 @@ def normalize(log_line: str, source: str = "") -> Optional[dict[str, Any]]:
         except Exception:
             scan_surface = line
     matched: Optional[LogPattern] = None
-    for pattern in PATTERNS:
+    # Non-ASCII text bypasses the pre-filter (Unicode case folding in `re` is
+    # wider than str.lower()); ASCII lines skip signatures that cannot match.
+    low = scan_surface.lower() if scan_surface.isascii() else None
+    if low is None or _ioc_gate_open(low):
+        candidates = PATTERNS
+    else:
+        candidates = _NON_IOC_PATTERNS
+    for pattern in candidates:
+        if low is not None:
+            terms = _GENERIC_GATES.get(pattern.name)
+            if terms is not None and not _terms_hit(terms, low):
+                continue
         if pattern.regex.search(scan_surface):
             matched = pattern
             break

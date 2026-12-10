@@ -349,18 +349,94 @@ def _is_internal_line(line: str) -> bool:
     ip = _extract_ip(line)
     if ip and (ip in INTERNAL_IPS or _is_private_ip(ip)):
         return True
-    stripped = re.sub(r'^\S+\s+\S+\s+', '', line).strip()
+    stripped = _LEADING_TWO_TOKENS_RE.sub('', line, count=1).strip()
     if not stripped or stripped in ("-", "--", "---"):
         return True
     # v1.6.4: lines whose User-Agent matches a known-good crawler/monitor.
     try:
         from app.core.attack_detector import _check_benign_ua
-        m = re.search(r'"([^"]+)"\s*$', line)
+        m = _LAST_QUOTED_RE.search(line)
         if m and _check_benign_ua(m.group(1)):
             return True
     except Exception:  # pragma: no cover - defensive
         pass
     return False
+
+
+_LEADING_TWO_TOKENS_RE = re.compile(r'^\S+\s+\S+\s+')
+_LAST_QUOTED_RE = re.compile(r'"([^"]+)"\s*$')
+
+# Request targets AEGIS's own agents and dashboard hit every few seconds. No
+# rule keys on them when the caller is internal, and a request from an EXTERNAL
+# address to the very same path is untouched by the check below (the source
+# address is what decides, never the path alone).
+_HOUSEKEEPING_PATHS = frozenset({
+    "/health", "/api/v1/edr/events", "/api/v1/nodes/heartbeat", "/ws",
+})
+# uvicorn's websocket lifecycle lines carry no address at all.
+_UVICORN_WS_LIFECYCLE = ("INFO:     connection open", "INFO:     connection closed")
+
+
+def _is_housekeeping_line(line: str) -> bool:
+    """True for uvicorn access lines of AEGIS's own routes from internal peers.
+
+    Pure string slicing (no regex) so it can run before everything else.
+    Expected shape: ``INFO:     <ip>:<port> - "<METHOD> <target> HTTP/x" <status> ...``
+    (also ``"WebSocket /ws" [accepted]`` and a PM2 timestamp prefix). Anything
+    that does not fit exactly returns False and takes the normal path.
+    """
+    if line.startswith(_UVICORN_WS_LIFECYCLE):
+        return True
+    marker = line.find(' - "')
+    if marker < 1:
+        return False
+    req_start = marker + 4
+    req_end = line.find('"', req_start)
+    if req_end == -1:
+        return False
+    parts = line[req_start:req_end].split(" ")
+    if len(parts) < 2:
+        return False
+    target = parts[1]
+    qmark = target.find("?")
+    if (target if qmark == -1 else target[:qmark]) not in _HOUSEKEEPING_PATHS:
+        return False
+    head = line[:marker].rsplit(None, 1)
+    if not head:
+        return False
+    peer = head[-1]
+    if peer.startswith("["):  # [::1]:51234
+        end = peer.find("]")
+        if end == -1:
+            return False
+        ip = peer[1:end]
+    elif peer.count(":") == 1:  # 127.0.0.1:51234
+        ip = peer.partition(":")[0]
+    else:
+        ip = peer
+    return bool(ip) and (ip in INTERNAL_IPS or _is_private_ip(ip))
+
+
+# Python log records of the HTTP client and the scheduler at DEBUG/INFO: AEGIS
+# talking to its own switch/DB/jobs, never attacker-controlled text. Anchored
+# on the record header so a request line that merely CONTAINS "[httpx]" in a
+# path or user-agent does not qualify.
+_OWN_QUIET_RECORD_RE = re.compile(
+    r"^(?:\S+ )?\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} "
+    r"\[(?:httpx|httpcore(?:\.[\w.]+)?|apscheduler(?:\.[\w.]+)?)\] (?:DEBUG|INFO): "
+)
+
+
+def _is_own_quiet_record(line: str) -> bool:
+    if "[http" not in line and "[apscheduler" not in line:
+        return False
+    return _OWN_QUIET_RECORD_RE.match(line) is not None
+
+
+# Opt back in to streaming AEGIS's own lines to the websocket "logs.stream"
+# topic. Off by default: nothing in the shipped dashboard subscribes to it and
+# every such line cost a bus event plus a broadcast per connected client.
+_STREAM_INTERNAL_LINES = os.environ.get("AEGIS_LOG_STREAM_INTERNAL", "").strip() == "1"
 
 
 # Paths that operator dashboards / Next.js assets hit at high frequency.
@@ -564,6 +640,7 @@ class LogWatcher:
             "lines_read": 0,
             "lines_processed": 0,
             "events_published": 0,
+            "lines_skipped_own": 0,
             "tail_restarts": 0,
             "stall_warnings": 0,
             "last_line_at": None,
@@ -896,13 +973,25 @@ class LogWatcher:
     # ---------------------------------------------------------------
     # Per-line pipeline
     # ---------------------------------------------------------------
+    async def _publish_log_line(self, line: str) -> None:
+        try:
+            from app.core.events import event_bus
+            await event_bus.publish("log_line", {
+                "_event_type": "log_line",
+                "line": line[:1000],
+                "timestamp": datetime.utcnow().isoformat(),
+            })
+        except Exception:
+            pass  # Never let stream publishing break log processing.
+
     async def _process_line(self, line: str, source: str = "cayde6-api"):
         """Ingest one raw log line.
 
         Pipeline order (single responsibility per stage):
 
-            1. Publish the raw line to the `log_line` topic (UI stream).
-            2. Drop AEGIS-internal lines.
+            0. Drop AEGIS housekeeping traffic / own quiet log records (no regex).
+            1. Drop AEGIS-internal lines (before any publish or normalization).
+            2. Publish the raw line to the `log_line` topic (UI stream).
             3. Normalize via `event_normalizer.normalize(line, source=...)`
                which now owns ALL pattern → event-type classification.
             4. Gate ONCE on safe IPs (RFC1918, CGNAT, AEGIS_SAFE_IPS).
@@ -914,20 +1003,25 @@ class LogWatcher:
                incidents because they observe ACROSS events.
         """
         self._stats["lines_processed"] += 1
-        # 1) Raw stream for the operator's "Live Log" widget.
-        try:
-            from app.core.events import event_bus
-            await event_bus.publish("log_line", {
-                "_event_type": "log_line",
-                "line": line[:1000],
-                "timestamp": datetime.utcnow().isoformat(),
-            })
-        except Exception:
-            pass  # Never let stream publishing break log processing.
 
-        # 2) Drop internal/own infrastructure noise.
-        if _is_internal_line(line):
+        # 0) Cheapest possible drops first: AEGIS's own housekeeping traffic
+        #    and its own quiet logger records. No stream copy, no regex.
+        if _is_housekeeping_line(line) or _is_own_quiet_record(line):
+            self._stats["lines_skipped_own"] += 1
             return
+
+        # 1) Drop internal/own infrastructure noise BEFORE it is copied into
+        #    the event stream or normalized. (The raw `log_line` topic only
+        #    feeds the websocket "logs.stream" topic; no rule consumes it.)
+        internal = _is_internal_line(line)
+        if internal:
+            self._stats["lines_skipped_own"] += 1
+            if _STREAM_INTERNAL_LINES:
+                await self._publish_log_line(line)
+            return
+
+        # 2) Raw stream for the operator's "Live Log" widget.
+        await self._publish_log_line(line)
 
         # 3) Delegate classification.
         event = None
